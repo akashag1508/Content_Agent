@@ -27,6 +27,7 @@ After completing your research, return your findings in this EXACT format:
 **Target Audience:** [Who exactly this resonates with]
 **Unique Angle:** [The specific hook that makes this stand out]
 **Keywords to Target:** `keyword1`, `keyword2`, `keyword3`
+**Source:** [ONE real URL to a relevant trending article, forum post, or news item you found during research]
 
 ---
 
@@ -44,5 +45,6 @@ After completing your research, return your findings in this EXACT format:
 - Titles must be specific and punchy — no generic ideas like "How to use AI"
 - Rank ideas based on actual evidence of trending potential (search volume signals, engagement, recency)
 - If topics are unrelated, find ideas that bridge them where possible; otherwise cover each proportionally
-- Never repeat the same angle twice across the 10 ideas.
+- Never repeat the same angle twice across the 10 ideas
+- The Source URL must be a real URL you actually retrieved from a web search result — do not invent URLs
 """
