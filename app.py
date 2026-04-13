@@ -15,6 +15,7 @@ from dotenv import load_dotenv, set_key
 from openai import AzureOpenAI, NotFoundError, AuthenticationError, APIConnectionError
 from duckduckgo_search import DDGS
 from master_prompt import MASTER_PROMPT
+from article_writer_prompt import WRITER_SYSTEM_PROMPT
 
 # ─── Setup ────────────────────────────────────────────────────────────────────
 
@@ -207,6 +208,11 @@ def init_state():
         "total_cost": 0.0,
         "runs": 0,
         "search_log": [],
+        # Writer agent state
+        "selected_idea": None,
+        "article_draft": None,
+        "article_cost": 0.0,
+        "nav_page": "Research",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -361,12 +367,20 @@ def render_idea_card(idea: dict, index: int):
 """
     st.markdown(card_html, unsafe_allow_html=True)
 
-    with st.expander("See full details", expanded=False):
-        st.markdown(f"**Target Audience:** {idea.get('target_audience', '')}")
-        st.markdown(f"**Unique Angle:** {idea.get('unique_angle', '')}")
-        st.markdown(f"**Keywords to Target:** {idea.get('keywords', '')}")
-        if idea.get("why_trending"):
-            st.markdown(f"**Full Trend Analysis:** {idea.get('why_trending', '')}")
+    col_exp, col_btn = st.columns([3, 1])
+    with col_exp:
+        with st.expander("See full details", expanded=False):
+            st.markdown(f"**Target Audience:** {idea.get('target_audience', '')}")
+            st.markdown(f"**Unique Angle:** {idea.get('unique_angle', '')}")
+            st.markdown(f"**Keywords to Target:** {idea.get('keywords', '')}")
+            if idea.get("why_trending"):
+                st.markdown(f"**Full Trend Analysis:** {idea.get('why_trending', '')}")
+    with col_btn:
+        if st.button("✍️ Write Article", key=f"write_{index}", use_container_width=True):
+            st.session_state.selected_idea = idea
+            st.session_state.article_draft = None
+            st.session_state.nav_page = "Write Article"
+            st.rerun()
 
 
 # ─── Agent ────────────────────────────────────────────────────────────────────
@@ -459,6 +473,73 @@ def run_agent(topics: list, max_searches: int, max_cost: float):
     return None
 
 
+# ─── Writer Agent ─────────────────────────────────────────────────────────────
+
+def run_writer_agent(idea: dict, instructions: str):
+    """
+    Call the writer agent (single LLM call — no search loop needed).
+    Returns (article_text, cost) or (None, 0.0) on error.
+    """
+    client = AzureOpenAI(
+        azure_endpoint=load_setting("AZURE_OPENAI_ENDPOINT"),
+        api_key=load_setting("AZURE_OPENAI_KEY"),
+        api_version=load_setting("AZURE_OPENAI_API_VERSION", "2024-12-01-preview"),
+    )
+    deployment = load_setting("AZURE_OPENAI_DEPLOYMENT")
+
+    idea_brief = (
+        f"**Title / Topic:** {idea.get('title', '')}\n"
+        f"**Content Type:** {idea.get('content_type', '')}\n"
+        f"**Trend Strength:** {idea.get('trend_strength', '')}\n"
+        f"**Why It's Trending:** {idea.get('why_trending', '')}\n"
+        f"**Target Audience:** {idea.get('target_audience', '')}\n"
+        f"**Unique Angle:** {idea.get('unique_angle', '')}\n"
+        f"**Keywords to Target:** {idea.get('keywords', '')}"
+    )
+
+    user_message = (
+        f"Write a draft article based on this content brief:\n\n"
+        f"{idea_brief}\n\n"
+        f"---\n\n"
+        f"## Writing Instructions\n\n"
+        f"{instructions}"
+    )
+
+    messages = [
+        {"role": "system", "content": WRITER_SYSTEM_PROMPT},
+        {"role": "user",   "content": user_message},
+    ]
+
+    try:
+        with st.status("Writing article...", expanded=True) as status:
+            st.write("📝 Generating your draft article…")
+            response = client.chat.completions.create(
+                model=deployment,
+                messages=messages,
+                max_tokens=4000,
+            )
+            status.update(label="Draft ready!", state="complete", expanded=False)
+
+        content = response.choices[0].message.content
+        cost = 0.0
+        if response.usage:
+            cost = (
+                response.usage.prompt_tokens / 1000 * 0.005 +
+                response.usage.completion_tokens / 1000 * 0.015
+            )
+        return content, cost
+
+    except NotFoundError:
+        st.error(f"Deployment **'{deployment}'** not found. Go to **Settings** and fix the deployment name.")
+        return None, 0.0
+    except AuthenticationError:
+        st.error("Authentication failed. Check your **API Key** and **Endpoint** in Settings.")
+        return None, 0.0
+    except APIConnectionError:
+        st.error("Could not connect to Azure. Check your **Endpoint URL** and internet connection.")
+        return None, 0.0
+
+
 # ─── Sidebar ──────────────────────────────────────────────────────────────────
 
 with st.sidebar:
@@ -471,11 +552,14 @@ with st.sidebar:
     </div>
     """, unsafe_allow_html=True)
 
+    NAV_OPTIONS = ["Research", "Write Article", "Settings", "How to Use"]
     page = st.radio(
         "Navigation",
-        ["Research", "Settings", "How to Use"],
+        NAV_OPTIONS,
+        index=NAV_OPTIONS.index(st.session_state.nav_page),
         label_visibility="collapsed"
     )
+    st.session_state.nav_page = page
 
     st.markdown("<hr>", unsafe_allow_html=True)
 
@@ -647,6 +731,180 @@ if page == "Research":
             </div>
         </div>
         """, unsafe_allow_html=True)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  WRITE ARTICLE PAGE
+# ═══════════════════════════════════════════════════════════════════════════════
+
+elif page == "Write Article":
+
+    st.markdown("""
+    <div style='margin-bottom:24px;'>
+        <h1 style='color:#111827; font-size:1.8rem; font-weight:800; margin:0;'>
+            ✍️ Article Writer
+        </h1>
+        <p style='color:#6B7280; margin-top:6px; font-size:0.9rem;'>
+            Select a topic from Research, add your writing instructions, and the AI will draft the article.
+        </p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    if not settings_complete():
+        st.warning("Azure OpenAI is not configured. Go to **Settings** to add your credentials.")
+
+    # ── Step 1: Show selected idea (or prompt to select one) ──────────────────
+
+    selected_idea = st.session_state.get("selected_idea")
+
+    if selected_idea:
+        title        = selected_idea.get("title", "")
+        content_type = selected_idea.get("content_type", "")
+        trend        = selected_idea.get("trend_strength", "")
+        why          = selected_idea.get("why_trending", "")
+        preview      = why[:220] + ("…" if len(why) > 220 else "")
+
+        st.markdown(
+            f'<div style="background:#EFF6FF; border:1px solid #BFDBFE; border-radius:12px;'
+            f' padding:16px 20px; margin-bottom:20px;">'
+            f'  <div style="font-size:0.7rem; font-weight:700; letter-spacing:1.2px;'
+            f'       text-transform:uppercase; color:#93C5FD; margin-bottom:6px;">Selected Topic</div>'
+            f'  <div style="font-weight:700; color:#1D4ED8; font-size:1rem; margin-bottom:4px;">{title}</div>'
+            f'  <div style="color:#374151; font-size:0.82rem; margin-bottom:6px;">'
+            f'    {content_type} · {trend}</div>'
+            f'  <div style="color:#6B7280; font-size:0.82rem; line-height:1.55;">{preview}</div>'
+            f'</div>',
+            unsafe_allow_html=True,
+        )
+
+        if st.button("← Change Topic", key="change_topic"):
+            st.session_state.selected_idea = None
+            st.session_state.article_draft = None
+            st.session_state.nav_page = "Research"
+            st.rerun()
+
+    else:
+        st.markdown("""
+        <div style="background:#FFFBEB; border:1px solid #FDE68A; border-radius:12px;
+                    padding:20px; margin-bottom:20px;">
+            <div style="font-weight:600; color:#92400E; margin-bottom:4px;">No topic selected yet</div>
+            <div style="color:#78350F; font-size:0.88rem;">
+                Go to <strong>Research</strong>, run the agent, then click
+                <strong>"✍️ Write Article"</strong> on any idea card.
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+
+        if st.button("Go to Research →", type="primary"):
+            st.session_state.nav_page = "Research"
+            st.rerun()
+
+    # ── Step 2: Writing instructions ─────────────────────────────────────────
+
+    if selected_idea:
+        st.markdown(
+            '<div class="section-label" style="margin-top:8px; margin-bottom:6px;">Writing Instructions</div>',
+            unsafe_allow_html=True,
+        )
+
+        DEFAULT_INSTRUCTIONS = """\
+Write a well-structured, engaging article of approximately 800–1200 words.
+
+**Tone:** Informative and professional, yet accessible and conversational
+**Format:**
+- Compelling headline (can differ from the brief title if it's stronger)
+- Hook introduction — 150–200 words that pull the reader in
+- 3–4 main sections with H2 headings
+- Bullet points or numbered lists where they aid clarity
+- Strong conclusion with a key takeaway and a call-to-action
+
+**Style:**
+- Be specific and concrete — no generic advice
+- Use data, real-world examples, or scenarios wherever possible
+- Naturally incorporate the target keywords (don't stuff)
+- Write for the stated target audience"""
+
+        if "writer_instructions" not in st.session_state:
+            st.session_state.writer_instructions = DEFAULT_INSTRUCTIONS
+
+        instructions = st.text_area(
+            "writing_instructions",
+            value=st.session_state.writer_instructions,
+            height=260,
+            label_visibility="collapsed",
+            placeholder="Tell the AI how to write: tone, length, format, style, audience…",
+        )
+        st.session_state.writer_instructions = instructions
+
+        st.markdown(
+            '<div style="font-size:0.78rem; color:#9CA3AF; margin-bottom:12px;">'
+            'Edit the instructions above to control tone, length, format, and style. '
+            'The agent will follow them precisely.'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+
+        write_btn = st.button(
+            "Write Draft →",
+            type="primary",
+            disabled=not settings_complete(),
+        )
+
+        if write_btn:
+            if not instructions.strip():
+                st.warning("Please provide writing instructions before running.")
+            else:
+                draft, cost = run_writer_agent(selected_idea, instructions)
+                if draft:
+                    st.session_state.article_draft = draft
+                    st.session_state.article_cost  = cost
+                    st.session_state.total_cost   += cost
+                    st.rerun()
+                else:
+                    st.error("Writing failed. Check your Settings and try again.")
+
+    # ── Step 3: Display draft ─────────────────────────────────────────────────
+
+    if st.session_state.get("article_draft") and selected_idea:
+        draft = st.session_state.article_draft
+
+        st.markdown("<hr>", unsafe_allow_html=True)
+
+        col_label, col_cost = st.columns([4, 1])
+        with col_label:
+            st.markdown(
+                '<div class="section-label" style="margin-bottom:8px;">Draft Article</div>',
+                unsafe_allow_html=True,
+            )
+        with col_cost:
+            st.markdown(
+                f'<div style="text-align:right; font-size:0.78rem; color:#9CA3AF; padding-top:2px;">'
+                f'~${st.session_state.article_cost:.4f}</div>',
+                unsafe_allow_html=True,
+            )
+
+        with st.expander("Preview (rendered)", expanded=True):
+            st.markdown(draft)
+
+        with st.expander("Raw Markdown", expanded=False):
+            st.code(draft, language="markdown")
+
+        title_slug = (
+            selected_idea.get("title", "article")[:50]
+            .replace(" ", "_")
+            .lower()
+        )
+        st.download_button(
+            label="Download Draft as Markdown",
+            data=draft.encode("utf-8"),
+            file_name=f"draft_{title_slug}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md",
+            mime="text/markdown",
+        )
+
+        st.markdown("<br>", unsafe_allow_html=True)
+        if st.button("Re-write with Updated Instructions"):
+            st.session_state.article_draft = None
+            st.rerun()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
