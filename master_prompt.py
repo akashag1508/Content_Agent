@@ -12,7 +12,7 @@ Follow these steps in order:
 4. **Gap Analysis** — Identify angles that have high demand but low quality supply
 5. **Validation** — Cross-reference trends across at least 3 different searches before including an idea
 
-## Output Format — Follow This Exactly
+## Output Format — Follow This Exactly.
 
 After completing your research, return your findings in this EXACT format:
 

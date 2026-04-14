@@ -6,11 +6,13 @@ import os
 import re
 import sys
 import json
+import html as _html
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
 import streamlit as st
+import streamlit.components.v1 as components
 from dotenv import load_dotenv, set_key
 from openai import AzureOpenAI, NotFoundError, AuthenticationError, APIConnectionError
 from duckduckgo_search import DDGS
@@ -194,6 +196,20 @@ st.markdown("""
 
     /* Hide streamlit branding */
     #MainMenu, footer, header { visibility: hidden; }
+
+    /* Always show sidebar collapse/expand toggle arrow */
+    [data-testid="collapsedControl"] {
+        visibility: visible !important;
+        opacity: 1 !important;
+        display: flex !important;
+        background: #F8FAFC;
+        border: 1px solid #E5E7EB;
+        border-radius: 0 8px 8px 0;
+        box-shadow: 2px 0 6px rgba(0,0,0,0.08);
+    }
+    [data-testid="collapsedControl"] svg {
+        color: #374151 !important;
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -252,6 +268,57 @@ def web_search(query: str, max_results: int = 6) -> str:
     except Exception as e:
         return f"Search error: {e}"
 
+def copy_button(text: str, label: str = "📋 Copy All Text", key: str = "copy_btn"):
+    """Render a clipboard copy button using browser JS."""
+    # Use a <script> tag to hold the text so JSON-encoding is safe from
+    # HTML attribute escaping issues (double-quotes in article text would
+    # break an onclick="...writeText(jsonStr)..." attribute).
+    safe_key = re.sub(r'[^a-zA-Z0-9]', '_', key)
+    js_text = json.dumps(text)
+    components.html(
+        f"""
+        <script>
+        var _cpyText_{safe_key} = {js_text};
+        function _doCopy_{safe_key}() {{
+            var btn = document.getElementById('_cpybtn_{safe_key}');
+            var restore = function() {{
+                btn.innerText = {json.dumps(label)};
+                btn.style.background = '#2563EB';
+            }};
+            var done = function() {{
+                btn.innerText = '✓ Copied!';
+                btn.style.background = '#059669';
+                setTimeout(restore, 2000);
+            }};
+            if (navigator.clipboard && window.isSecureContext) {{
+                navigator.clipboard.writeText(_cpyText_{safe_key}).then(done).catch(function() {{
+                    fallback(); done();
+                }});
+            }} else {{
+                fallback(); done();
+            }}
+            function fallback() {{
+                var ta = document.createElement('textarea');
+                ta.value = _cpyText_{safe_key};
+                ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
+                document.body.appendChild(ta);
+                ta.focus(); ta.select();
+                try {{ document.execCommand('copy'); }} catch(e) {{}}
+                document.body.removeChild(ta);
+            }}
+        }}
+        </script>
+        <button id="_cpybtn_{safe_key}" onclick="_doCopy_{safe_key}()"
+            style="background:#2563EB; color:#fff; border:none; padding:8px 18px;
+                   border-radius:8px; font-weight:600; cursor:pointer; font-size:14px;
+                   transition:background 0.2s; width:100%;">
+            {label}
+        </button>
+        """,
+        height=48,
+    )
+
+
 TOOLS = [{
     "type": "function",
     "function": {
@@ -287,17 +354,29 @@ def parse_ideas(text: str) -> tuple:
         idea["title"] = lines[0].strip() if lines else "Untitled"
 
         def extract(field_name):
-            pattern = r'\*\*' + re.escape(field_name) + r'\*\*\s*[:\-]?\s*(.+)'
-            m = re.search(pattern, section)
+            # Capture everything after the field label up to the next **Field** marker
+            # or end of section, across multiple lines.
+            pattern = (r'\*\*' + re.escape(field_name) + r'\*\*\s*[:\-]?\s*'
+                       r'(.+?)(?=\n\s*\*\*[A-Za-z]|\Z)')
+            m = re.search(pattern, section, re.DOTALL)
             return m.group(1).strip() if m else ""
 
-        idea["content_type"]   = extract("Content Type")
-        idea["trend_strength"] = extract("Trend Strength")
-        idea["why_trending"]   = extract("Why It's Trending")
+        def extract_url(text: str) -> str:
+            """Pull the first http(s) URL out of a field value."""
+            m = re.search(r'https?://\S+', text)
+            if m:
+                url = m.group(0).rstrip('.,);>')  # strip trailing punctuation
+                return url
+            return ""
+
+        idea["content_type"]    = extract("Content Type")
+        idea["trend_strength"]  = extract("Trend Strength")
+        idea["why_trending"]    = extract("Why It's Trending")
         idea["target_audience"] = extract("Target Audience")
-        idea["unique_angle"]   = extract("Unique Angle")
-        idea["keywords"]       = extract("Keywords to Target")
-        idea["source"]         = extract("Source")
+        idea["unique_angle"]    = extract("Unique Angle")
+        idea["keywords"]        = extract("Keywords to Target")
+        raw_source              = extract("Source")
+        idea["source"]          = extract_url(raw_source) or raw_source
 
         ideas.append(idea)
 
@@ -336,43 +415,46 @@ def render_idea_card(idea: dict, index: int):
     else:
         trend_class = "evergreen"
 
-    # First 2 sentences of why_trending
-    sentences = why_trending.split(". ")
-    short_why = ". ".join(sentences[:2])
-    if short_why and not short_why.endswith("."):
+    # First 3 sentences of why_trending for the card summary
+    sentences = re.split(r'(?<=[.!?])\s+', why_trending.strip())
+    short_why = " ".join(sentences[:3])
+    if short_why and not short_why.endswith((".", "!", "?")):
         short_why += "."
 
     # Google search URL
     google_url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(title)
 
-    # Source link HTML
-    source_html = ""
-    if source and source.startswith("http"):
-        source_html = f'<a class="source-link" href="{source}" target="_blank">📰 View Source →</a>'
+    # HTML-escape all user content before embedding in HTML to prevent broken markup
+    t_safe  = _html.escape(title)
+    sw_safe = _html.escape(short_why)
+    ts_safe = _html.escape(trend_strength)
+    ct_safe = _html.escape(content_type)
 
     card_html = f"""
 <div class="idea-card">
   <div style="display:flex; align-items:center; gap:10px; margin-bottom:12px; flex-wrap:wrap;">
     <span class="idea-number">{index}</span>
-    <span class="badge badge-{trend_class}">{trend_strength}</span>
-    <span class="badge badge-type">{content_type}</span>
+    <span class="badge badge-{trend_class}">{ts_safe}</span>
+    <span class="badge badge-type">{ct_safe}</span>
   </div>
-  <div style="font-size:1rem; font-weight:700; color:#111827; margin-bottom:8px;">{title}</div>
-  <div style="font-size:0.875rem; color:#374151; line-height:1.6; margin-bottom:12px;">{short_why}</div>
-  <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
-    <a href="{google_url}" target="_blank" class="source-link">🔗 Search Google →</a>
-    {source_html}
-  </div>
+  <div style="font-size:1rem; font-weight:700; color:#111827; margin-bottom:8px;">{t_safe}</div>
+  <div style="font-size:0.875rem; color:#374151; line-height:1.6; margin-bottom:4px;">{sw_safe}</div>
 </div>
 """
     st.markdown(card_html, unsafe_allow_html=True)
 
+    # Render links via Streamlit markdown (reliable href handling)
+    link_parts = [f"[🔍 Search Google]({google_url})"]
+    if source and source.startswith("http"):
+        link_parts.append(f"[📰 View Source]({source})")
+    st.markdown("&nbsp;&nbsp;|&nbsp;&nbsp;".join(link_parts))
+
     col_exp, col_btn = st.columns([3, 1])
     with col_exp:
         with st.expander("See full details", expanded=False):
-            st.markdown(f"**Target Audience:** {idea.get('target_audience', '')}")
-            st.markdown(f"**Unique Angle:** {idea.get('unique_angle', '')}")
-            st.markdown(f"**Keywords to Target:** {idea.get('keywords', '')}")
+            st.markdown(f"**Target Audience:** {idea.get('target_audience', '_Not available_')}")
+            st.markdown(f"**Unique Angle:** {idea.get('unique_angle', '_Not available_')}")
+            st.markdown(f"**Keywords to Target:** {idea.get('keywords', '_Not available_')}")
             if idea.get("why_trending"):
                 st.markdown(f"**Full Trend Analysis:** {idea.get('why_trending', '')}")
     with col_btn:
@@ -629,7 +711,7 @@ if page == "Research":
         col1, col2 = st.columns([2, 1])
         with col1:
             with st.expander("Advanced Options"):
-                max_searches = st.slider("Max web searches", 3, 20, 8,
+                max_searches = st.slider("Max web searches", 3, 20, 5,
                     help="More searches = better results but higher cost")
                 max_cost = st.number_input("Cost limit per run ($)", 0.10, 5.0, 0.50, 0.10,
                     help="Agent stops if estimated cost reaches this amount")
@@ -712,12 +794,16 @@ if page == "Research":
             f"**Topics:** {topics_label}\n\n---\n\n"
             f"{result_text}"
         )
-        st.download_button(
-            label="Download Report as Markdown",
-            data=md_content.encode("utf-8"),
-            file_name=f"content_ideas_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md",
-            mime="text/markdown",
-        )
+        col_dl, col_cp = st.columns([2, 1])
+        with col_dl:
+            st.download_button(
+                label="Download Report as Markdown",
+                data=md_content.encode("utf-8"),
+                file_name=f"content_ideas_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md",
+                mime="text/markdown",
+            )
+        with col_cp:
+            copy_button(md_content, label="📋 Copy All Text", key="copy_research")
 
     elif not run_btn:
         # Placeholder when no results
@@ -870,7 +956,8 @@ Write a well-structured, engaging article of approximately 800–1200 words.
 
         st.markdown("<hr>", unsafe_allow_html=True)
 
-        col_label, col_cost = st.columns([4, 1])
+        # Header row: label | cost | Copy Article button (at the top of the box)
+        col_label, col_cost, col_cp = st.columns([3, 1, 1])
         with col_label:
             st.markdown(
                 '<div class="section-label" style="margin-bottom:8px;">Draft Article</div>',
@@ -878,10 +965,12 @@ Write a well-structured, engaging article of approximately 800–1200 words.
             )
         with col_cost:
             st.markdown(
-                f'<div style="text-align:right; font-size:0.78rem; color:#9CA3AF; padding-top:2px;">'
+                f'<div style="text-align:right; font-size:0.78rem; color:#9CA3AF; padding-top:6px;">'
                 f'~${st.session_state.article_cost:.4f}</div>',
                 unsafe_allow_html=True,
             )
+        with col_cp:
+            copy_button(draft, label="📋 Copy Article", key="copy_article")
 
         with st.expander("Preview (rendered)", expanded=True):
             st.markdown(draft)
@@ -894,17 +983,18 @@ Write a well-structured, engaging article of approximately 800–1200 words.
             .replace(" ", "_")
             .lower()
         )
-        st.download_button(
-            label="Download Draft as Markdown",
-            data=draft.encode("utf-8"),
-            file_name=f"draft_{title_slug}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md",
-            mime="text/markdown",
-        )
-
-        st.markdown("<br>", unsafe_allow_html=True)
-        if st.button("Re-write with Updated Instructions"):
-            st.session_state.article_draft = None
-            st.rerun()
+        col_dl, col_rw = st.columns([2, 1])
+        with col_dl:
+            st.download_button(
+                label="Download Draft as Markdown",
+                data=draft.encode("utf-8"),
+                file_name=f"draft_{title_slug}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md",
+                mime="text/markdown",
+            )
+        with col_rw:
+            if st.button("Re-write with Updated Instructions", use_container_width=True):
+                st.session_state.article_draft = None
+                st.rerun()
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
