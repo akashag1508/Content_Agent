@@ -1,4 +1,7 @@
 .env
+.venv/
 __pycache__/
 *.pyc
 content_ideas_*.md
+draft_*.md
+.claude/

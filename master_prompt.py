@@ -6,7 +6,7 @@ Find REAL, CURRENT trending content ideas — not generic advice. Use web search
 ## Research Process
 Follow these steps in order:
 
-1. **Trend Discovery** — Search for "trending [topic] 2025", "[topic] viral content", "top [topic] discussions Reddit", "[topic] news this week"
+1. **Trend Discovery** — Search for "trending [topic] [current year]", "[topic] viral content", "top [topic] discussions Reddit", "[topic] news this week"
 2. **Audience Intent** — Search for "what people want to know about [topic]", "[topic] most searched questions"
 3. **Competitor Analysis** — Search for "[topic] popular YouTube videos", "[topic] top articles", "[topic] most shared posts"
 4. **Gap Analysis** — Identify angles that have high demand but low quality supply

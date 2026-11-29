@@ -18,6 +18,7 @@ from openai import AzureOpenAI, NotFoundError, AuthenticationError, APIConnectio
 from duckduckgo_search import DDGS
 from master_prompt import MASTER_PROMPT
 from article_writer_prompt import WRITER_SYSTEM_PROMPT
+from parsing import parse_ideas
 
 # ─── Setup ────────────────────────────────────────────────────────────────────
 
@@ -335,68 +336,6 @@ TOOLS = [{
 }]
 
 
-# ─── Result Parsing ────────────────────────────────────────────────────────────
-
-def parse_ideas(text: str) -> tuple:
-    """
-    Parse the agent output into a list of idea dicts and a summary string.
-    Returns (list_of_ideas, summary_text).
-    """
-    # Split on idea section headers
-    parts = re.split(r'\n### \d+\.', text)
-
-    ideas = []
-    for section in parts[1:]:  # skip preamble before first idea
-        idea = {}
-
-        # Title is the first non-empty line
-        lines = section.strip().splitlines()
-        idea["title"] = lines[0].strip() if lines else "Untitled"
-
-        def extract(field_name):
-            # Capture everything after the field label up to the next **Field** marker
-            # or end of section, across multiple lines.
-            pattern = (r'\*\*' + re.escape(field_name) + r'\*\*\s*[:\-]?\s*'
-                       r'(.+?)(?=\n\s*\*\*[A-Za-z]|\Z)')
-            m = re.search(pattern, section, re.DOTALL)
-            return m.group(1).strip() if m else ""
-
-        def extract_url(text: str) -> str:
-            """Pull the first http(s) URL out of a field value."""
-            m = re.search(r'https?://\S+', text)
-            if m:
-                url = m.group(0).rstrip('.,);>')  # strip trailing punctuation
-                return url
-            return ""
-
-        idea["content_type"]    = extract("Content Type")
-        idea["trend_strength"]  = extract("Trend Strength")
-        idea["why_trending"]    = extract("Why It's Trending")
-        idea["target_audience"] = extract("Target Audience")
-        idea["unique_angle"]    = extract("Unique Angle")
-        idea["keywords"]        = extract("Keywords to Target")
-        raw_source              = extract("Source")
-        idea["source"]          = extract_url(raw_source) or raw_source
-
-        ideas.append(idea)
-
-    # Extract summary (everything after the last ---)
-    summary_text = ""
-    last_divider = text.rfind("\n---")
-    if last_divider != -1:
-        tail = text[last_divider + 4:].strip()
-        # Make sure we're not capturing a divider that is between ideas
-        if "Trend Analysis" in text:
-            summary_start = text.find("## 📈 Trend Analysis Summary")
-            if summary_start != -1:
-                summary_text = text[summary_start:].strip()
-                # Trim trailing --- if present
-                if summary_text.endswith("---"):
-                    summary_text = summary_text[:-3].strip()
-
-    return ideas, summary_text
-
-
 # ─── Idea Card Rendering ──────────────────────────────────────────────────────
 
 def render_idea_card(idea: dict, index: int):
@@ -486,6 +425,7 @@ def run_agent(topics: list, max_searches: int, max_cost: float):
         {"role": "user",   "content": (
             f"Research and identify the top 10 trending content ideas for: "
             f"{', '.join(repr(t) for t in topics)}. "
+            f"Today's date is {datetime.now():%B %d, %Y}. "
             f"Search the web thoroughly and return findings in the exact format specified."
         )},
     ]
@@ -551,6 +491,29 @@ def run_agent(topics: list, max_searches: int, max_cost: float):
                 return msg.content, total_cost, loop_count
 
             break
+
+        # Budget exhausted before the model wrote its report: ask for the
+        # final answer from the research gathered so far.
+        status.update(label="Budget reached — writing report from research so far...")
+        if messages and getattr(messages[-1], "tool_calls", None):
+            messages.pop()  # drop an unanswered tool-call turn
+        messages.append({"role": "user", "content":
+            "Stop searching. Using only the research gathered so far, write the final "
+            "report now in the exact output format specified."})
+        try:
+            response = client.chat.completions.create(
+                model=deployment, messages=messages, max_tokens=4000,
+            )
+        except Exception as e:
+            st.error(f"Could not produce the final report: {e}")
+            return None
+        if response.usage:
+            total_cost += (response.usage.prompt_tokens / 1000 * cost_per_1k_in +
+                           response.usage.completion_tokens / 1000 * cost_per_1k_out)
+        content = response.choices[0].message.content
+        if content:
+            status.update(label="Research complete!", state="complete", expanded=False)
+            return content, total_cost, loop_count
 
     return None
 
@@ -711,8 +674,8 @@ if page == "Research":
         col1, col2 = st.columns([2, 1])
         with col1:
             with st.expander("Advanced Options"):
-                max_searches = st.slider("Max web searches", 3, 20, 5,
-                    help="More searches = better results but higher cost")
+                max_searches = st.slider("Max search rounds", 3, 20, 5,
+                    help="Each round can run several searches. More rounds = better results but higher cost")
                 max_cost = st.number_input("Cost limit per run ($)", 0.10, 5.0, 0.50, 0.10,
                     help="Agent stops if estimated cost reaches this amount")
         with col2:
@@ -732,7 +695,7 @@ if page == "Research":
         st.session_state.results = None
 
         # Topic tags
-        tags_html = "".join(f'<span class="topic-tag">{t}</span>' for t in topics)
+        tags_html = "".join(f'<span class="topic-tag">{_html.escape(t)}</span>' for t in topics)
         st.markdown(f'<div style="margin-bottom:16px;">{tags_html}</div>', unsafe_allow_html=True)
 
         outcome = run_agent(topics, max_searches, max_cost)
@@ -1143,7 +1106,7 @@ elif page == "How to Use":
         ("Enter Your Topics",
          "Go to <strong>Research</strong> and type one topic per line (e.g. 'AI tools', 'fitness', 'crypto'). You can mix unrelated topics."),
         ("Set Limits (Optional)",
-         "Expand <strong>Advanced Options</strong> to set how many searches to run and your cost cap. Default is 8 searches and $0.50 max."),
+         "Expand <strong>Advanced Options</strong> to set how many searches to run and your cost cap. Default is 5 search rounds and $0.50 max."),
         ("Start Research",
          "Click <strong>Start Research</strong>. The agent searches the web, analyses trends, and builds your report. This takes 30–90 seconds."),
         ("Download Report",
@@ -1176,7 +1139,7 @@ The default cost cap is $0.50, which is very safe for normal usage.
 
     with st.expander("Why does the agent do multiple searches?"):
         st.markdown("""
-The AI agent breaks your topic into several targeted search queries (e.g. "trending AI tools 2025",
+The AI agent breaks your topic into several targeted search queries (e.g. "trending AI tools this year",
 "viral AI content Reddit", "top AI YouTube topics") to get a well-rounded view of what's trending.
 More searches = more accurate and diverse results.
         """)

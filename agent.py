@@ -35,7 +35,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 DEPLOYMENT     = os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4o")
 API_VERSION    = os.getenv("AZURE_OPENAI_API_VERSION", "2024-12-01-preview")
 MAX_TOKENS     = 4000
-MAX_TOOL_LOOPS = 10   # max web searches per run (keeps cost low)
+MAX_TOOL_LOOPS = 10   # max search rounds per run (the model may run several searches per round)
 
 # Cost guard — GPT-4o pricing (per 1K tokens, adjust if using a different model)
 COST_PER_1K_INPUT  = 0.005   # $0.005 per 1K input tokens
@@ -131,6 +131,7 @@ def run_research_agent(topics: list[str]) -> str | None:
     user_message = (
         f"Research and identify the top 10 trending content ideas for these topics: "
         f"{topics_formatted}.\n\n"
+        f"Today's date is {datetime.now():%B %d, %Y}. "
         f"Search the web thoroughly to find what is actually trending right now. "
         f"Return your findings using the exact output format specified."
     )
@@ -195,7 +196,7 @@ def run_research_agent(topics: list[str]) -> str | None:
             for tool_call in message.tool_calls:
                 args   = json.loads(tool_call.function.arguments)
                 query  = args.get("query", "")
-                print(f"  [{loop_count + 1}/{MAX_TOOL_LOOPS}] Searching: {query}")
+                print(f"  [round {loop_count + 1}/{MAX_TOOL_LOOPS}] Searching: {query}")
                 result = web_search(query)
 
                 messages.append({
@@ -216,8 +217,26 @@ def run_research_agent(topics: list[str]) -> str | None:
 
         break
 
-    print("  Agent reached max search rounds.")
-    return None
+    # Budget exhausted before the model wrote its report: ask for the final
+    # answer from the research gathered so far instead of discarding it.
+    print("  Search/cost budget reached — writing report from research so far...")
+    if messages and getattr(messages[-1], "tool_calls", None):
+        messages.pop()  # drop an unanswered tool-call turn
+    messages.append({"role": "user", "content":
+        "Stop searching. Using only the research gathered so far, write the final "
+        "report now in the exact output format specified."})
+    try:
+        response = client.chat.completions.create(
+            model=DEPLOYMENT, messages=messages, max_tokens=MAX_TOKENS,
+        )
+    except Exception as e:
+        print(f"  Could not produce final report: {e}")
+        return None
+    if response.usage:
+        total_cost += (response.usage.prompt_tokens / 1000 * COST_PER_1K_INPUT +
+                       response.usage.completion_tokens / 1000 * COST_PER_1K_OUTPUT)
+    print(f"  Done — {loop_count} search rounds | ~${total_cost:.4f} cost")
+    return response.choices[0].message.content
 
 
 # ─── Output ───────────────────────────────────────────────────────────────────
